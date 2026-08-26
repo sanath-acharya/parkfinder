@@ -1,0 +1,30 @@
+spring:
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: true
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+parkpulse:
+  carpark:
+    dataset:
+      url: https://data.gov.sg/api/action/datastore_search
+      resource-id: d_23f946fa557947f93a8043bbef41dd09
+      page-size: 500
+    availability:
+      url: https://api.data.gov.sg/v1/transport/carpark-availability
+      connect-timeout-seconds: 5
+      read-timeout-seconds: 15
+      max-retries: 3
+      retry-delay-ms: 0
+    freshness:
+      stale-after-minutes: 10
+    sync:
+      cron: "0 */5 * * * *"
+    search:
+      max-radius-meters: 10000
+      max-results: 50
+      default-radius-meters: 2000
+      default-limit: 10
