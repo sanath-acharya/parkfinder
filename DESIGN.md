@@ -219,7 +219,8 @@ Multi-stage Dockerfile:
 
 Docker Compose:
 - PostgreSQL 16 Alpine with health check
-- App waits for `postgres` healthy before starting (`depends_on: condition: service_healthy`)
+- Redis 7 Alpine with health check (see §23.1/§23.10)
+- App waits for both `postgres` and `redis` healthy before starting (`depends_on: condition: service_healthy`)
 - All configuration via environment variables (no secrets in image)
 
 ## 19. Assumptions
@@ -239,7 +240,7 @@ Docker Compose:
 | Store only "C" lot type | Sum all lot types | Most users want car spots; simplifies the data model |
 | Preserve stale data | Delete on sync failure | Partial availability > no availability for the user |
 | Upsert on every sync | Delta comparison | API is a full snapshot; upsert is safe and simple |
-| No caching layer | Redis | ~2270 parks; DB queries are fast; adds no value at this scale |
+| No caching layer | Redis | ~2270 parks; DB queries are fast at MVP scale — **superseded in §23.1: Redis cache-aside was added in the production-hardening pass to absorb bursty read traffic** |
 
 ## 21. Alternatives Considered
 
@@ -291,9 +292,109 @@ Systematic debugging sequence:
 
 ---
 
+## 23. Production Hardening (Phase 2)
+
+The sections above describe the original MVP. This section documents the production-readiness pass: caching, concurrency safety, external-dependency resilience, rate limiting, security headers, observability, multi-instance scheduler safety, and a new lookup endpoint.
+
+### 23.1 Caching (Redis, cache-aside)
+
+`NearbySearchService` reads through `NearbySearchCacheService`, which implements cache-aside against Redis: check cache → on miss, query the DB and populate the cache → return. The cache key is derived from the rounded request parameters (`lat:lon:radius:limit`), so identical nearby-search requests within the TTL window are served from Redis without touching PostgreSQL.
+
+- **TTL is short (30s default)**: availability data is already eventually-consistent and carries its own `observedAt`/`stale` signal, so a short TTL is enough to absorb bursty read traffic (e.g. many users near the same location) without serving meaningfully outdated results.
+- **Fail-open on Redis unavailability**: `RedisConfig` uses a fail-fast Lettuce client, but `NearbySearchCacheService` catches Redis exceptions and falls back to querying the database directly, logging a warning. A Redis outage degrades latency, not availability — the API keeps serving correct results, just without the cache.
+- **Per-key lock to avoid cache stampede**: concurrent misses for the same key are serialized (in-process `synchronized` per key) so a burst of identical requests during a cold cache doesn't all hit the DB simultaneously.
+- **Not cached**: `GET /carparks/{id}` (low traffic per-ID lookups; caching cost isn't justified) and anything write-path related.
+
+### 23.2 Optimistic Locking & Bulk Stale Updates
+
+`CarParkAvailability` now has a `@Version` column (`V2__add_availability_version.sql`). Two scenarios motivated this:
+- A manual/future admin sync running concurrently with the scheduled sync could otherwise silently lose one of the two writers' updates (last-write-wins). With `@Version`, the losing writer gets an `ObjectOptimisticLockingFailureException`, which `AvailabilitySyncService` catches per-record, logs, and counts as `conflicted` in `SyncResult` — the rest of the batch still commits.
+- Each availability record is updated in its **own `REQUIRES_NEW` transaction** (via `TransactionTemplate`), not one big transaction for the whole sync. This bounds the blast radius of a single conflicting/failing row — one optimistic-lock conflict or DB error doesn't roll back the other ~2000 successful upserts in the same sync cycle.
+- **Bulk stale marking** (`markStaleBefore`) is a single `UPDATE ... WHERE last_successful_sync_at < :cutoff` bulk query instead of loading every row into memory and saving one-by-one — necessary once the failure path also needs to touch potentially thousands of rows without O(n) round trips.
+
+### 23.3 External API Resilience (Retry + Circuit Breaker)
+
+`AvailabilityClient` now composes Resilience4j's `Retry` and `CircuitBreaker` **programmatically** (`CircuitBreaker.decorateSupplier(circuitBreaker, Retry.decorateSupplier(retry, supplier))`), not via `@Retry`/`@CircuitBreaker` annotations. Annotations only take effect through a Spring AOP proxy; the programmatic API keeps the client fully unit-testable via direct instantiation and makes the CB-wraps-Retry composition explicit:
+- **CircuitBreaker wraps Retry, not the reverse**: the breaker checks its state first. If it's OPEN (the API is known to be down), the call short-circuits immediately with no retries wasted. If CLOSED, `Retry` runs its full backoff sequence, and the breaker only records the *final* outcome of that sequence — not each individual attempt.
+- **Retryable vs. non-retryable errors are classified explicitly**: `429`/`5xx`/timeouts are retried (`resilience4j.retry.instances.availabilityApi.retry-exceptions`); other `4xx` errors (e.g. a malformed request) are caught locally, logged, and treated as `Optional.empty()` — **not** counted against the circuit breaker, since a client-side bug shouldn't trip a breaker meant to signal "the external dependency is down."
+- Exponential backoff with a multiplier of 2, configurable attempt count via `AVAILABILITY_MAX_RETRIES`/`AVAILABILITY_RETRY_DELAY_MS` (env vars feed the resilience4j config directly — the old ad-hoc retry loop and its dedicated properties fields were removed as dead code once resilience4j owned this).
+- A Micrometer `Timer` (`parkpulse.availability.api.duration`, tagged by outcome) wraps every call for observability into external API latency/success rate.
+
+### 23.4 Rate Limiting
+
+`RateLimitFilter` implements an in-memory per-client token bucket (keyed by `X-Forwarded-For`'s first hop, or the socket remote address). This is **deliberately single-instance-scoped**, not a distributed limiter:
+- A shared/distributed limiter (Redis-backed, or ideally enforced at an API gateway/load balancer) is the "correct" answer at real scale, but adds real infrastructure and failure-mode complexity (what happens when the limiter store is down — fail open or closed?) that isn't justified for this assignment's traffic profile.
+- Each instance still independently protects its own resources (DB connections, the external API's own rate limits) from a single bad client or bug, which is the actual goal here — see §24 for how this evolves under real multi-instance load.
+- Idle buckets are evicted every 5 minutes (10-minute idle threshold) to bound memory growth from IP churn.
+- Configurable via `RATE_LIMIT_ENABLED`/`RATE_LIMIT_CAPACITY`/`RATE_LIMIT_REFILL_TOKENS`/`RATE_LIMIT_REFILL_PERIOD_SECONDS`; returns `429` with `Retry-After` and `X-RateLimit-*` headers.
+
+### 23.5 Security Hardening
+
+This remains a read-only, public-data API with no user accounts or sensitive data, so a full authentication/authorization layer (OAuth2, API keys) was judged out of scope for this assignment relative to its cost — see §24 for how this would be added if the API gained write endpoints or a billing model. What was implemented as the highest-value, lowest-cost hardening:
+- `SecurityHeadersFilter` sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy: geolocation=(), camera=(), microphone=()`.
+- No stack traces are ever returned to clients (`GlobalExceptionHandler` already enforced this in the MVP).
+- Rate limiting (§23.4) is itself a security control against abuse/DoS, not just a fairness mechanism.
+
+### 23.6 Observability
+
+- **Correlation IDs**: `CorrelationIdFilter` (runs first) assigns/reuses an `X-Correlation-Id`, stores it in SLF4J MDC, and echoes it on the response. Every subsequent filter, controller, and log line for that request/thread includes it — `logging.pattern.console`/`file` embed `%X{correlationId}`.
+- **Structured access logs**: `RequestLoggingFilter` logs one line per request (method, path, status, duration) and records a Micrometer `Timer` (`parkpulse.http.request.duration`, tagged by method/path/status). It wraps every other filter so it captures the true final status — including requests rejected by rate limiting further down the chain.
+- **Metrics**: Micrometer + `micrometer-registry-prometheus` expose `/actuator/prometheus`. Key custom metrics: cache hit/miss counters, `parkpulse.availability.api.duration` (external API latency by outcome), `parkpulse.ratelimit.rejected`, `parkpulse.http.request.duration`.
+- **Filter order** (lowest `@Order` = outermost): `CorrelationIdFilter`(1) → `RequestLoggingFilter`(2) → `SecurityHeadersFilter`(3) → `RateLimitFilter`(4).
+
+### 23.7 Health Checks (Liveness vs. Readiness)
+
+`management.endpoint.health.probes.enabled=true` splits `/actuator/health` into `/actuator/health/liveness` and `/actuator/health/readiness`, matching Kubernetes' liveness/readiness distinction even though this deployment target is Docker Compose, not k8s:
+- **Liveness** answers "is the process healthy enough to keep running, or should it be restarted?" — it does not depend on Redis/DB reachability, since a transient DB blip shouldn't cause an orchestrator to kill and restart an otherwise-healthy process.
+- **Readiness** answers "should traffic be routed to this instance right now?" — includes DB and Redis health, since an instance that can't reach its dependencies shouldn't receive traffic even if the JVM itself is fine.
+- Redis is included in the readiness group but the app is designed to keep serving (§23.1's fail-open cache) if Redis alone is down — the health signal is informational for ops, not a hard dependency the app crashes on.
+
+### 23.8 Scheduler Multi-Instance Safety (ShedLock)
+
+`AvailabilitySyncScheduler.syncAvailability()` is annotated `@SchedulerLock(name = "availabilitySync", lockAtLeastFor = "PT10S", lockAtMostFor = "PT4M")`, backed by `shedlock-provider-jdbc-template` against a new `shedlock` table (`V3__add_shedlock_table.sql`) in the existing PostgreSQL database.
+- **Why a DB-backed lock over a dedicated coordination service (e.g. ZooKeeper/etcd)**: the app already depends on PostgreSQL; adding a lock table there is zero new infrastructure, versus standing up a new coordination service purely for one scheduled job's mutual exclusion.
+- **`usingDbTime()`**: the lock's expiry is computed using the database's clock rather than each app instance's local clock, avoiding false-positive/false-negative lock expiry from clock skew between instances.
+- **`lockAtMostFor` (4 min) is intentionally shorter than the 5-minute cron interval**: if an instance crashes mid-sync while holding the lock, the lock releases before the next scheduled tick, so a crash never permanently wedges the sync.
+- This scales to N app instances safely; only one instance's scheduled trigger actually executes the sync per interval, and the others are safely skipped (visible in logs as "lock not acquired").
+
+### 23.9 New Endpoint: GET /api/v1/carparks/{carParkId}
+
+Added `CarParkDetailService` (kept separate from `NearbySearchService` for single-responsibility: no distance math, no cache-aside, and different inclusion rules — a car park with no/stale availability is still returned, since this is a direct lookup rather than a "show me what's usable nearby" search) and `CarParkNotFoundException` → `404 CAR_PARK_NOT_FOUND`.
+
+### 23.10 Docker Updates
+
+`docker-compose.yml` adds a `redis:7-alpine` service with a healthcheck; `app` now depends on both `postgres` and `redis` being healthy before starting. New environment variables for cache and rate-limit configuration (see README.md). No `Dockerfile` changes were needed — Redis runs as its own container, not embedded in the app image.
+
+### 23.11 Known Pre-Existing Issue (Not Introduced by This Work)
+
+`CarParkRepositoryIntegrationTest.findWithinBoundingBox_fetchesAvailabilityInJoin` fails intermittently due to Hibernate's first-level-cache (identity map) behavior: when the test's own `save()` calls have already loaded a `CarPark` into the persistence context within the same transaction, a subsequent `JOIN FETCH` query returns the already-managed (stale) entity instead of the freshly-joined one. This was verified to reproduce identically on `main` before any of this session's changes (via `git stash`), so it is a pre-existing test-isolation bug, not a regression. Left unfixed per this project's scope rules (don't fix pre-existing unrelated issues); the correct fix is likely `entityManager.clear()`/a fresh transaction boundary between the test's setup writes and its assertion query.
+
+### 23.12 Deliberately Deprioritized in This Pass
+
+- **Distributed rate limiting**: single-instance token buckets (§23.4) instead of a Redis-backed or gateway-level limiter.
+- **Full AuthN/AuthZ**: no OAuth2/API keys (§23.5) — not justified for a read-only public-data API within this assignment's scope.
+- **Cache invalidation on write**: the sync path doesn't proactively invalidate/refresh Redis entries after writing new availability; the short TTL (30s) makes this an acceptable trade rather than adding cache-invalidation complexity to the sync path.
+- **Distributed tracing** (e.g. OpenTelemetry spans across services): correlation IDs + structured logs give enough cross-request traceability for a single-service monolith; full tracing infrastructure isn't justified until there are multiple services to trace across.
+
+## 24. Architecture Evolution (Beyond This Assignment's Scope)
+
+How this design would change under conditions well beyond the current scale, for reference:
+
+| Trigger | What changes | Why |
+|---|---|---|
+| 10x–100x read traffic | Move rate limiting to an API gateway/CDN edge; make the Redis cache a shared cluster (not per-instance-agnostic, which it already is, but sized/HA'd); add a read replica for PostgreSQL | Spreads load off both the app tier and the primary DB before either becomes the bottleneck |
+| Multiple app instances behind a load balancer | Already safe today: ShedLock (§23.8) prevents duplicate scheduled syncs; Redis cache is already shared, not per-instance; rate limiting (§23.4) is the one component that becomes purely "per-instance fair share" rather than a global limit | The design was built with horizontal scale-out in mind from this pass onward |
+| Need for write endpoints (reservations, admin overrides) | Add real AuthN/AuthZ (OAuth2/API keys), request signing, audit logging | A read-only API's risk profile is fundamentally different from one that mutates state |
+| Need for sub-second freshness at very high write volume | Move from polling-based sync to a push/webhook or streaming model from the data source, if the upstream API supports it | Polling every 5 minutes is a reasonable trade at current scale but doesn't scale to real-time requirements |
+| Global (multi-region) deployment | Region-local read replicas/caches with a single region of truth for writes (there's only one writer — the sync job — today, so this is a natural fit) | Latency for geographically distant users; the sync job itself doesn't need to be multi-region since it's not user-facing |
+| True 99.99%+ availability requirement | Multi-AZ Postgres with automated failover, Redis Sentinel/Cluster instead of a single instance, blue/green or canary deploys instead of the current single-image rolling restart | Single points of failure (one Postgres, one Redis) are acceptable at this assignment's scope but not at that SLA |
+
+These are explicitly **not implemented** — documented here as the reasoned next steps rather than built preemptively, per the assignment's own guidance to avoid over-engineering beyond the actual requirements.
+
 ## Deprioritised Items
 
 - Filtering by lot type in search API (documented above)
 - Pagination of search results (limit is a simpler UX for proximity search)
 - Admin endpoint to manually trigger sync (`POST /api/v1/sync`) — useful for ops but not required
 - Historical availability tracking (only current availability stored)
+- Distributed rate limiting, full AuthN/AuthZ, proactive cache invalidation, distributed tracing — see §23.12 for the production-hardening pass's specific deprioritizations and rationale
