@@ -33,6 +33,16 @@ public class CarParkAvailability {
     @Column(name = "is_stale", nullable = false)
     private boolean stale;
 
+    /**
+     * Optimistic locking token. Protects against lost updates when two
+     * synchronisation operations race to update the same car park's availability
+     * (see V2 migration for the full rationale). Hibernate increments this
+     * automatically on every UPDATE and includes it in the WHERE clause.
+     */
+    @Version
+    @Column(name = "version", nullable = false)
+    private long version;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -65,6 +75,7 @@ public class CarParkAvailability {
     public void setLastSuccessfulSyncAt(Instant lastSuccessfulSyncAt) { this.lastSuccessfulSyncAt = lastSuccessfulSyncAt; }
     public boolean isStale() { return stale; }
     public void setStale(boolean stale) { this.stale = stale; }
+    public long getVersion() { return version; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }
 }
