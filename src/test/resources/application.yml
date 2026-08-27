@@ -17,8 +17,6 @@ parkpulse:
       url: https://api.data.gov.sg/v1/transport/carpark-availability
       connect-timeout-seconds: 5
       read-timeout-seconds: 15
-      max-retries: 3
-      retry-delay-ms: 0
     freshness:
       stale-after-minutes: 10
     sync:
@@ -28,3 +26,14 @@ parkpulse:
       max-results: 50
       default-radius-meters: 2000
       default-limit: 10
+    cache:
+      enabled: false
+      ttl-seconds: 30
+      lock-wait-millis: 200
+      connect-timeout-millis: 200
+      command-timeout-millis: 250
+    rate-limit:
+      enabled: false
+      capacity: 60
+      refill-tokens: 60
+      refill-period-seconds: 60

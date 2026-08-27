@@ -5,17 +5,28 @@ spring:
     password: ${DB_PASSWORD:parkpulse}
     hikari:
       connection-timeout: 30000
-      maximum-pool-size: 10
+      maximum-pool-size: ${DB_POOL_SIZE:10}
+      minimum-idle: ${DB_POOL_MIN_IDLE:2}
+      pool-name: parkpulse-hikari
   jpa:
     hibernate:
       ddl-auto: validate
     show-sql: false
+    open-in-view: false
     properties:
       hibernate:
         dialect: org.hibernate.dialect.PostgreSQLDialect
+        jdbc:
+          batch_size: 50
+        order_updates: true
   flyway:
     enabled: true
     locations: classpath:db/migration
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
 
 server:
   port: ${SERVER_PORT:8080}
@@ -24,10 +35,35 @@ management:
   endpoints:
     web:
       exposure:
-        include: health
+        # Only health, readiness/liveness probes, and metrics are exposed.
+        # Full actuator exposure (env, beans, heapdump, etc.) is a common
+        # information-disclosure mistake and is deliberately avoided here.
+        include: health,info,prometheus
   endpoint:
     health:
       show-details: never
+      probes:
+        enabled: true
+      group:
+        # Liveness: only "is the JVM/process alive" — must not fail merely because a
+        # downstream dependency (DB, Redis) is temporarily unavailable, or an
+        # orchestrator would kill and restart a perfectly healthy process.
+        liveness:
+          include: livenessState
+        # Readiness: "can this instance serve traffic" — PostgreSQL is required to
+        # serve any request, so it is included. Redis is deliberately NOT included:
+        # the API degrades gracefully to PostgreSQL when the cache is unavailable,
+        # so a Redis outage must not cause traffic to be routed away from healthy
+        # instances.
+        readiness:
+          include: readinessState,db
+  health:
+    livenessstate:
+      enabled: true
+    readinessstate:
+      enabled: true
+    redis:
+      enabled: true
 
 parkpulse:
   carpark:
@@ -39,8 +75,6 @@ parkpulse:
       url: ${AVAILABILITY_API_URL:https://api.data.gov.sg/v1/transport/carpark-availability}
       connect-timeout-seconds: ${AVAILABILITY_CONNECT_TIMEOUT:5}
       read-timeout-seconds: ${AVAILABILITY_READ_TIMEOUT:15}
-      max-retries: ${AVAILABILITY_MAX_RETRIES:3}
-      retry-delay-ms: ${AVAILABILITY_RETRY_DELAY_MS:1000}
     freshness:
       stale-after-minutes: ${AVAILABILITY_STALE_AFTER_MINUTES:10}
     sync:
@@ -50,3 +84,48 @@ parkpulse:
       max-results: ${SEARCH_MAX_RESULTS:50}
       default-radius-meters: ${SEARCH_DEFAULT_RADIUS:2000}
       default-limit: ${SEARCH_DEFAULT_LIMIT:10}
+    cache:
+      enabled: ${CACHE_ENABLED:true}
+      ttl-seconds: ${CACHE_TTL_SECONDS:30}
+      lock-wait-millis: ${CACHE_LOCK_WAIT_MILLIS:200}
+      connect-timeout-millis: ${CACHE_CONNECT_TIMEOUT_MILLIS:200}
+      command-timeout-millis: ${CACHE_COMMAND_TIMEOUT_MILLIS:250}
+    rate-limit:
+      enabled: ${RATE_LIMIT_ENABLED:true}
+      capacity: ${RATE_LIMIT_CAPACITY:60}
+      refill-tokens: ${RATE_LIMIT_REFILL_TOKENS:60}
+      refill-period-seconds: ${RATE_LIMIT_REFILL_PERIOD_SECONDS:60}
+
+resilience4j:
+  retry:
+    instances:
+      availabilityApi:
+        max-attempts: ${AVAILABILITY_MAX_RETRIES:3}
+        wait-duration: ${AVAILABILITY_RETRY_DELAY_MS:1000}ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        retry-exceptions:
+          - org.springframework.web.client.ResourceAccessException
+          - org.springframework.web.client.HttpServerErrorException
+          - org.springframework.web.client.HttpClientErrorException$TooManyRequests
+  circuitbreaker:
+    instances:
+      availabilityApi:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 30s
+        permitted-number-of-calls-in-half-open-state: 3
+        automatic-transition-from-open-to-half-open-enabled: true
+
+shedlock:
+  defaults:
+    lock-at-most-for: 10m
+
+logging:
+  pattern:
+    # Correlation ID (see CorrelationIdFilter) in every log line, console and file
+    # alike, so a single request's log lines can be grepped/queried together.
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%X{correlationId:-no-correlation-id}] %logger{36} - %msg%n"
+    file: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%X{correlationId:-no-correlation-id}] %logger{36} - %msg%n"

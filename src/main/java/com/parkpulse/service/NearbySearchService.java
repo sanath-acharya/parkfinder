@@ -19,11 +19,12 @@ import java.util.List;
  * Searches for car parks near a given coordinate with available lots.
  *
  * Strategy:
- * 1. Compute a bounding box (fast DB pre-filter).
- * 2. Load candidate car parks with availability in one query (avoids N+1).
- * 3. Apply accurate Haversine distance, filtering by radius.
- * 4. Exclude car parks with zero or no availability, or stale data per policy.
- * 5. Sort ascending by distance, apply limit.
+ * 1. Check the Redis cache-aside layer (see {@link NearbySearchCacheService}); return on hit.
+ * 2. On miss, compute a bounding box (fast DB pre-filter).
+ * 3. Load candidate car parks with availability in one query (avoids N+1).
+ * 4. Apply accurate Haversine distance, filtering by radius.
+ * 5. Exclude car parks with zero or no availability, or stale data per policy.
+ * 6. Sort ascending by distance, apply limit, populate the cache.
  */
 @Service
 public class NearbySearchService {
@@ -33,14 +34,17 @@ public class NearbySearchService {
     private final CarParkRepository carParkRepository;
     private final HaversineDistanceCalculator distanceCalculator;
     private final ParkPulseProperties properties;
+    private final NearbySearchCacheService cacheService;
 
     public NearbySearchService(
             CarParkRepository carParkRepository,
             HaversineDistanceCalculator distanceCalculator,
-            ParkPulseProperties properties) {
+            ParkPulseProperties properties,
+            NearbySearchCacheService cacheService) {
         this.carParkRepository = carParkRepository;
         this.distanceCalculator = distanceCalculator;
         this.properties = properties;
+        this.cacheService = cacheService;
     }
 
     @Transactional(readOnly = true)
@@ -49,6 +53,29 @@ public class NearbySearchService {
 
         log.debug("Searching for car parks near ({},{}) within {}m, limit {}",
                 latitude, longitude, radiusMeters, limit);
+
+        String cacheKey = cacheService.buildKey(latitude, longitude, radiusMeters, limit);
+        var cached = cacheService.get(cacheKey);
+        if (cached.isPresent()) {
+            return cached.get();
+        }
+
+        // Coalesce concurrent misses for the identical key within this instance so a
+        // burst of requests for the same location does not all hit PostgreSQL at once.
+        synchronized (cacheService.lockFor(cacheKey)) {
+            var cachedAfterLock = cacheService.get(cacheKey);
+            if (cachedAfterLock.isPresent()) {
+                return cachedAfterLock.get();
+            }
+
+            List<NearbyCarParkDto> result = searchDatabase(latitude, longitude, radiusMeters, limit);
+            cacheService.put(cacheKey, result);
+            return result;
+        }
+    }
+
+    private List<NearbyCarParkDto> searchDatabase(
+            double latitude, double longitude, double radiusMeters, int limit) {
 
         var bbox = distanceCalculator.boundingBox(latitude, longitude, radiusMeters);
 
@@ -98,3 +125,4 @@ public class NearbySearchService {
         );
     }
 }
+
