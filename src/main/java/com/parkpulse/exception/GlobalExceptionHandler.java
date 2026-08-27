@@ -58,6 +58,12 @@ public class GlobalExceptionHandler {
                 ex.getMessage(), request.getRequestURI());
     }
 
+    @ExceptionHandler(CarParkNotFoundException.class)
+    public ResponseEntity<ErrorResponse> handleCarParkNotFound(
+            CarParkNotFoundException ex, HttpServletRequest request) {
+        return error(HttpStatus.NOT_FOUND, "CAR_PARK_NOT_FOUND", ex.getMessage(), request.getRequestURI());
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponse> handleUnexpected(Exception ex, HttpServletRequest request) {
         log.error("Unexpected error processing request {}: {}", request.getRequestURI(), ex.getMessage(), ex);

@@ -1,10 +1,13 @@
 package com.parkpulse.controller;
 
 import com.parkpulse.config.ParkPulseProperties;
+import com.parkpulse.dto.CarParkDetailDto;
 import com.parkpulse.dto.NearbyCarParksResponse;
+import com.parkpulse.service.CarParkDetailService;
 import com.parkpulse.service.NearbySearchService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -17,11 +20,14 @@ import org.springframework.web.bind.annotation.RestController;
 public class CarParkController {
 
     private final NearbySearchService nearbySearchService;
+    private final CarParkDetailService carParkDetailService;
     private final ParkPulseProperties properties;
 
     public CarParkController(NearbySearchService nearbySearchService,
+                              CarParkDetailService carParkDetailService,
                               ParkPulseProperties properties) {
         this.nearbySearchService = nearbySearchService;
+        this.carParkDetailService = carParkDetailService;
         this.properties = properties;
     }
 
@@ -51,6 +57,15 @@ public class CarParkController {
 
         var results = nearbySearchService.findNearby(latitude, longitude, effectiveRadius, effectiveLimit);
         return ResponseEntity.ok(NearbyCarParksResponse.of(results));
+    }
+
+    /**
+     * Fetch a single car park's details and latest known availability by its
+     * {@code carParkNo} identifier (e.g. {@code HE12}).
+     */
+    @GetMapping("/{carParkId}")
+    public ResponseEntity<CarParkDetailDto> getCarPark(@PathVariable String carParkId) {
+        return ResponseEntity.ok(carParkDetailService.findByCarParkId(carParkId));
     }
 
     private void validateCoordinates(double latitude, double longitude) {

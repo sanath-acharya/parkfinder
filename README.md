@@ -9,9 +9,15 @@ ParkPulse is a Spring Boot REST API that helps users find available HDB car park
 ## Features
 
 - **Nearby search**: Find available car parks within a configurable radius of any coordinate
+- **Car park detail lookup**: Fetch a single car park's location and latest availability by ID
 - **Live availability**: Regularly syncs with data.gov.sg to show current lot availability
 - **Stale data handling**: Clearly marks when availability data is older than the freshness threshold
-- **Resilient**: Degrades gracefully when the live API is slow, down, or rate-limiting
+- **Resilient**: Retry with exponential backoff + circuit breaker around the external availability API; degrades gracefully when it is slow, down, or rate-limiting
+- **Cached reads**: Redis-backed cache-aside for the nearby-search hot path, with automatic fallback to the database if Redis is unavailable
+- **Rate limited**: Per-client token-bucket limiting protects the API and its dependencies from abuse
+- **Secure by default**: Baseline security response headers (no stack traces ever leak to clients)
+- **Observable**: Correlation IDs on every request/log line, structured access logs, Micrometer/Prometheus metrics, liveness/readiness health probes
+- **Multi-instance safe**: The availability-sync scheduler uses a DB-backed distributed lock (ShedLock) so multiple app instances never sync concurrently
 - **Input validation**: Validates all parameters with descriptive error messages
 
 ## Architecture
@@ -19,9 +25,11 @@ ParkPulse is a Spring Boot REST API that helps users find available HDB car park
 ```
 HTTP Request
     ↓
+[CorrelationIdFilter → RequestLoggingFilter → SecurityHeadersFilter → RateLimitFilter]
+    ↓
 CarParkController
     ↓
-NearbySearchService
+NearbySearchService ──→ NearbySearchCacheService (Redis cache-aside)
     ↓
 CarParkRepository (bounding-box pre-filter)
     ↓
@@ -29,8 +37,11 @@ HaversineDistanceCalculator (accurate distance + radius filter)
     ↓
 Response (sorted by distance, availability included)
 
-Scheduled (every 5 minutes):
-AvailabilitySyncScheduler → AvailabilitySyncService → AvailabilityClient → data.gov.sg
+GET /api/v1/carparks/{carParkId}:
+CarParkController → CarParkDetailService → CarParkRepository
+
+Scheduled (every 5 minutes, ShedLock-guarded so only one instance runs it):
+AvailabilitySyncScheduler → AvailabilitySyncService → AvailabilityClient (retry + circuit breaker) → data.gov.sg
 
 On Startup:
 StartupDataLoader → CarParkImportService → data.gov.sg (static dataset)
@@ -44,6 +55,10 @@ See [DESIGN.md](DESIGN.md) for full design documentation.
 - Java 21
 - Spring Boot 3.3
 - PostgreSQL 16
+- Redis 7 (cache-aside for nearby search)
+- Resilience4j (retry + circuit breaker for the external availability API)
+- ShedLock (distributed scheduler lock, backed by PostgreSQL)
+- Micrometer + Prometheus registry (metrics)
 - Flyway (database migrations)
 - Maven
 - Docker / Docker Compose
@@ -59,7 +74,7 @@ docker compose up --build
 ```
 
 The application will:
-1. Start PostgreSQL
+1. Start PostgreSQL and Redis
 2. Run Flyway migrations
 3. Import ~2270 car parks from data.gov.sg
 4. Sync live availability from the API
@@ -118,9 +133,45 @@ GET /api/v1/carparks/nearby?latitude=1.3521&longitude=103.8198&radius=1000&limit
 }
 ```
 
+### GET /api/v1/carparks/{carParkId}
+
+Look up a single car park by its ID, including its latest known availability if any has ever been synced.
+
+**Example request**
+```
+GET /api/v1/carparks/HE12
+```
+
+**Example response**
+```json
+{
+  "carParkId": "HE12",
+  "address": "BLK 5 JALAN BESAR",
+  "latitude": 1.3022,
+  "longitude": 103.8536,
+  "availableLots": 31,
+  "totalLots": 105,
+  "lotType": "C",
+  "availabilityObservedAt": "2026-08-26T15:22:06Z",
+  "stale": false
+}
+```
+
+Unlike `/nearby`, a car park with no availability data yet (or currently stale) is still returned — the `availableLots`/`totalLots`/`lotType`/`availabilityObservedAt`/`stale` fields are simply `null`. Returns `404 CAR_PARK_NOT_FOUND` if the ID doesn't exist.
+
 ### GET /actuator/health
 
-Returns application health status.
+Returns application health status. `/actuator/health/liveness` and `/actuator/health/readiness` expose the split liveness/readiness probes used for container orchestration (see DESIGN.md §"Health Checks").
+
+### Response headers on every request
+
+| Header | Purpose |
+|---|---|
+| `X-Correlation-Id` | Echoes (or generates) a per-request correlation ID; include it when reporting issues |
+| `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy` | Baseline security headers |
+| `X-RateLimit-Limit`, `X-RateLimit-Remaining` | Current rate-limit bucket state for the caller |
+
+A client exceeding the rate limit receives `429 RATE_LIMIT_EXCEEDED` with a `Retry-After` header.
 
 ## Data Sources
 
@@ -147,6 +198,15 @@ Environment variables (with defaults):
 | `SEARCH_MAX_RESULTS`         | `50`                                                 | Maximum allowed results            |
 | `SEARCH_DEFAULT_RADIUS`      | `2000`                                               | Default search radius (m)          |
 | `SEARCH_DEFAULT_LIMIT`       | `10`                                                 | Default result limit               |
+| `REDIS_HOST`                 | `localhost`                                          | Redis host for nearby-search cache  |
+| `REDIS_PORT`                 | `6379`                                               | Redis port                          |
+| `REDIS_PASSWORD`              | *(empty)*                                            | Redis password, if required         |
+| `CACHE_ENABLED`               | `true`                                                | Enable Redis cache-aside for nearby search |
+| `CACHE_TTL_SECONDS`           | `30`                                                  | Cache entry time-to-live (seconds) |
+| `RATE_LIMIT_ENABLED`          | `true`                                                | Enable the per-client token-bucket rate limiter |
+| `RATE_LIMIT_CAPACITY`         | `60`                                                  | Token bucket capacity (max burst)  |
+| `RATE_LIMIT_REFILL_TOKENS`    | `60`                                                  | Tokens added per refill period     |
+| `RATE_LIMIT_REFILL_PERIOD_SECONDS` | `60`                                             | Refill period (seconds)            |
 
 ## Data Synchronisation
 
@@ -175,15 +235,16 @@ docker run --rm -v "$(pwd)":/workspace -w /workspace \
 ```
 src/main/java/com/parkpulse/
 ├── ParkPulseApplication.java    # Spring Boot entry point
-├── client/                      # HTTP clients for external APIs
-├── config/                      # Configuration properties and beans
+├── client/                      # HTTP clients for external APIs (retry + circuit breaker)
+├── config/                      # Configuration properties and beans (Redis, ShedLock, etc.)
 ├── controller/                  # REST controllers
 ├── dto/                         # API request/response DTOs
 ├── entity/                      # JPA entities
 ├── exception/                   # Exception types and global handler
 ├── external/                    # External API DTO types
+├── filter/                      # Servlet filters: correlation ID, access logging, security headers, rate limiting
 ├── repository/                  # Spring Data JPA repositories
-├── scheduler/                   # Scheduled jobs
+├── scheduler/                   # Scheduled jobs (ShedLock-guarded)
 ├── service/                     # Business logic
 └── util/                        # Coordinate transform, distance calc
 

@@ -10,7 +10,9 @@ public record ParkPulseProperties(
         AvailabilityProperties availability,
         FreshnessProperties freshness,
         SyncProperties sync,
-        SearchProperties search
+        SearchProperties search,
+        CacheProperties cache,
+        RateLimitProperties rateLimit
 ) {
     public record DatasetProperties(
             String url,
@@ -18,12 +20,15 @@ public record ParkPulseProperties(
             int pageSize
     ) {}
 
+    /**
+     * HTTP client tuning for the availability sync. Retry attempts/backoff for this
+     * call are configured separately (see {@code resilience4j.retry.instances.availabilityApi}
+     * in application.yml) since resilience4j owns the retry/circuit-breaker policy.
+     */
     public record AvailabilityProperties(
             String url,
             int connectTimeoutSeconds,
-            int readTimeoutSeconds,
-            int maxRetries,
-            long retryDelayMs
+            int readTimeoutSeconds
     ) {}
 
     public record FreshnessProperties(
@@ -43,5 +48,27 @@ public record ParkPulseProperties(
             int maxResults,
             int defaultRadiusMeters,
             int defaultLimit
+    ) {}
+
+    /**
+     * Cache-aside configuration for the nearby-search read path.
+     * TTL is intentionally short: availability data is eventually consistent
+     * and already carries its own observed-at/staleness signal.
+     */
+    public record CacheProperties(
+            boolean enabled,
+            long ttlSeconds,
+            long lockWaitMillis
+    ) {}
+
+    /**
+     * Simple application-level token-bucket rate limiting.
+     * See DESIGN.md for how this evolves to gateway-level limiting at scale.
+     */
+    public record RateLimitProperties(
+            boolean enabled,
+            int capacity,
+            int refillTokens,
+            long refillPeriodSeconds
     ) {}
 }

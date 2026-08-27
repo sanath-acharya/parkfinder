@@ -9,8 +9,11 @@ import com.parkpulse.repository.CarParkAvailabilityRepository;
 import com.parkpulse.repository.CarParkRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -29,6 +32,19 @@ import java.util.Optional;
  * - On failure: preserve last known data, mark stale if beyond threshold.
  * - Car parks in the availability API but not in our static data are silently skipped
  *   (they would lack coordinates and cannot be used for proximity search).
+ *
+ * Transaction boundary: each car park's upsert runs in its OWN transaction
+ * (REQUIRES_NEW), not one giant transaction for the whole sync. This is deliberate:
+ * - Isolation: an optimistic-lock conflict (two writers racing on the same row) only
+ *   ever rolls back the single record involved. A shared transaction would risk the
+ *   whole batch being rolled back, or an inconsistent persistence-context state, once
+ *   any one record's flush fails.
+ * - Partial progress: the external snapshot has ~2,000 entries; if the process is
+ *   interrupted midway, already-committed records stay committed instead of being lost.
+ * - Isolation level: PostgreSQL's default READ COMMITTED is sufficient here — each
+ *   per-record transaction reads and writes exactly one row, so no cross-row
+ *   consistency guarantee is needed, and the whole system already treats availability
+ *   as eventually consistent.
  */
 @Service
 public class AvailabilitySyncService {
@@ -41,23 +57,31 @@ public class AvailabilitySyncService {
     private final CarParkRepository carParkRepository;
     private final CarParkAvailabilityRepository availabilityRepository;
     private final ParkPulseProperties properties;
+    private final TransactionTemplate requiresNewTransactionTemplate;
 
     public AvailabilitySyncService(
             AvailabilityClient availabilityClient,
             CarParkRepository carParkRepository,
             CarParkAvailabilityRepository availabilityRepository,
-            ParkPulseProperties properties) {
+            ParkPulseProperties properties,
+            PlatformTransactionManager transactionManager) {
         this.availabilityClient = availabilityClient;
         this.carParkRepository = carParkRepository;
         this.availabilityRepository = availabilityRepository;
         this.properties = properties;
+        this.requiresNewTransactionTemplate = new TransactionTemplate(transactionManager);
+        this.requiresNewTransactionTemplate.setPropagationBehavior(
+                org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     /**
      * Fetches live data and reconciles with stored availability.
      * Called by the scheduler and also available for manual triggering.
+     *
+     * Not itself @Transactional: each record is committed independently (see class
+     * Javadoc), and {@link #markStaleRecords()} manages its own transaction via the
+     * repository's bulk update method.
      */
-    @Transactional
     public SyncResult sync() {
         log.info("Starting availability synchronisation");
 
@@ -80,21 +104,33 @@ public class AvailabilitySyncService {
         Instant syncTime = Instant.now();
         int updated = 0;
         int skipped = 0;
+        int conflicted = 0;
 
         for (AvailabilityApiResponse.CarparkData carparkData : carparkDataList) {
             try {
-                boolean processed = processCarparkAvailability(carparkData, syncTime);
+                boolean processed = Boolean.TRUE.equals(requiresNewTransactionTemplate.execute(
+                        status -> processCarparkAvailability(carparkData, syncTime)));
                 if (processed) updated++;
                 else skipped++;
+            } catch (OptimisticLockingFailureException e) {
+                // Another writer (e.g. a manual sync overlapping the scheduled one) updated
+                // this row first. The data is an idempotent snapshot, so we simply skip this
+                // record for the current run rather than retry: the next scheduled sync will
+                // overwrite it with fresh data within minutes. Because each record has its own
+                // transaction, this failure affects only this one row — every other car park
+                // processed in this run remains committed.
+                log.warn("Optimistic lock conflict updating availability for {}, will retry on next sync: {}",
+                        carparkData.carparkNumber(), e.getMessage());
+                conflicted++;
             } catch (Exception e) {
                 log.warn("Failed to process availability for {}: {}", carparkData.carparkNumber(), e.getMessage());
                 skipped++;
             }
         }
 
-        log.info("Availability sync complete: {} updated, {} skipped (unknown car parks or malformed)",
-                updated, skipped);
-        return SyncResult.success(updated, skipped);
+        log.info("Availability sync complete: {} updated, {} skipped (unknown car parks or malformed), {} conflicted (optimistic lock)",
+                updated, skipped, conflicted);
+        return SyncResult.success(updated, skipped, conflicted);
     }
 
     private boolean processCarparkAvailability(
@@ -102,7 +138,7 @@ public class AvailabilitySyncService {
 
         Optional<CarPark> carParkOpt = carParkRepository.findByCarParkNo(data.carparkNumber());
         if (carParkOpt.isEmpty()) {
-            // Car park exists in live API but not in static dataset — skip
+            // Car park exists in live API but not in our static dataset — skip
             return false;
         }
 
@@ -145,28 +181,23 @@ public class AvailabilitySyncService {
         avail.setLastSuccessfulSyncAt(syncTime);
         avail.setStale(false);
 
+        // save() flushes within this REQUIRES_NEW transaction; a concurrent writer that
+        // already advanced the @Version column surfaces as OptimisticLockingFailureException
+        // here, caught by the caller in sync().
         availabilityRepository.save(avail);
         return true;
     }
 
     /**
-     * Marks all non-stale records as stale when a sync fails.
-     * Preserves the last known data — does not delete it.
+     * Marks all non-stale, sufficiently old records as stale via a single database-side
+     * bulk UPDATE. See {@link CarParkAvailabilityRepository#markStaleBefore} for the
+     * rationale versus loading all rows and saving them one by one.
      */
-    private int markStaleRecords() {
+    @Transactional
+    int markStaleRecords() {
         Instant staleThreshold = Instant.now()
                 .minus(properties.freshness().staleAfterDuration());
-
-        var all = availabilityRepository.findAll();
-        int marked = 0;
-        for (CarParkAvailability avail : all) {
-            if (!avail.isStale() && avail.getLastSuccessfulSyncAt().isBefore(staleThreshold)) {
-                avail.setStale(true);
-                availabilityRepository.save(avail);
-                marked++;
-            }
-        }
-        return marked;
+        return availabilityRepository.markStaleBefore(staleThreshold);
     }
 
     private Instant parseObservedAt(String updateDatetime, Instant fallback) {
@@ -192,12 +223,12 @@ public class AvailabilitySyncService {
         }
     }
 
-    public record SyncResult(boolean success, int updated, int skipped, int markedStale) {
-        static SyncResult success(int updated, int skipped) {
-            return new SyncResult(true, updated, skipped, 0);
+    public record SyncResult(boolean success, int updated, int skipped, int markedStale, int conflicted) {
+        static SyncResult success(int updated, int skipped, int conflicted) {
+            return new SyncResult(true, updated, skipped, 0, conflicted);
         }
         static SyncResult failure(int markedStale) {
-            return new SyncResult(false, 0, 0, markedStale);
+            return new SyncResult(false, 0, 0, markedStale, 0);
         }
     }
 }

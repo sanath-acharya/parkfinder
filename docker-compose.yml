@@ -16,11 +16,24 @@ services:
       timeout: 5s
       retries: 5
 
+  redis:
+    image: redis:7-alpine
+    container_name: parkpulse-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   app:
     build: .
     container_name: parkpulse-app
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     ports:
       - "8080:8080"
@@ -28,6 +41,8 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/parkpulse
       DB_USERNAME: parkpulse
       DB_PASSWORD: parkpulse
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
       AVAILABILITY_API_URL: https://api.data.gov.sg/v1/transport/carpark-availability
       AVAILABILITY_CONNECT_TIMEOUT: 5
       AVAILABILITY_READ_TIMEOUT: 15
@@ -39,6 +54,12 @@ services:
       SEARCH_MAX_RESULTS: 50
       SEARCH_DEFAULT_RADIUS: 2000
       SEARCH_DEFAULT_LIMIT: 10
+      CACHE_ENABLED: "true"
+      CACHE_TTL_SECONDS: 30
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_CAPACITY: 60
+      RATE_LIMIT_REFILL_TOKENS: 60
+      RATE_LIMIT_REFILL_PERIOD_SECONDS: 60
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8080/actuator/health || exit 1"]
       interval: 30s

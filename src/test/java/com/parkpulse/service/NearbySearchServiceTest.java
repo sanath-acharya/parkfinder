@@ -14,6 +14,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
@@ -25,6 +26,9 @@ class NearbySearchServiceTest {
     @Mock
     private CarParkRepository carParkRepository;
 
+    @Mock
+    private NearbySearchCacheService cacheService;
+
     private NearbySearchService service;
 
     private static final double USER_LAT = 1.3521;
@@ -35,11 +39,18 @@ class NearbySearchServiceTest {
         var calc = new HaversineDistanceCalculator();
         var search = new ParkPulseProperties.SearchProperties(10000, 50, 2000, 10);
         var freshness = new ParkPulseProperties.FreshnessProperties(10);
-        var avail = new ParkPulseProperties.AvailabilityProperties("", 5, 15, 3, 100L);
+        var avail = new ParkPulseProperties.AvailabilityProperties("", 5, 15);
         var dataset = new ParkPulseProperties.DatasetProperties("", "", 500);
         var sync = new ParkPulseProperties.SyncProperties("0 */5 * * * *");
-        var props = new ParkPulseProperties(dataset, avail, freshness, sync, search);
-        service = new NearbySearchService(carParkRepository, calc, props);
+        var cache = new ParkPulseProperties.CacheProperties(false, 30, 200);
+        var rateLimit = new ParkPulseProperties.RateLimitProperties(false, 60, 60, 60);
+        var props = new ParkPulseProperties(dataset, avail, freshness, sync, search, cache, rateLimit);
+        // Cache is always a miss in these tests so every scenario exercises the
+        // database path; cache-specific behaviour is covered by NearbySearchCacheServiceTest.
+        when(cacheService.buildKey(anyDouble(), anyDouble(), anyDouble(), anyInt())).thenReturn("test-key");
+        when(cacheService.get(anyString())).thenReturn(Optional.empty());
+        when(cacheService.lockFor(anyString())).thenReturn(new Object());
+        service = new NearbySearchService(carParkRepository, calc, props, cacheService);
     }
 
     @Test
